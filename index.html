@@ -43,6 +43,7 @@ a{color:var(--tx);font-weight:700}
 <h1>Git Push HP</h1>
 <section>
 <label for="token">Token GitHub</label><input id="token" type="password" autocomplete="off">
+<label for="vtoken">Token Vercel (kosongkan kalau tidak perlu link)</label><input id="vtoken" type="password" autocomplete="off">
 <label class="ck"><input type="checkbox" id="keep">Simpan token di HP ini</label>
 </section>
 <nav class="tabs"><button id="tPush">Push</button><button id="tNew">Buat Repo</button><button id="tList">Repo Saya</button></nav>
@@ -78,9 +79,9 @@ a{color:var(--tx);font-weight:700}
 "use strict";
 const $=id=>document.getElementById(id);
 const load=()=>{try{return JSON.parse(localStorage.getItem('gitpush'))||{}}catch{return{}}};
-const save=()=>{try{localStorage.setItem('gitpush',JSON.stringify({repo:$('repo').value,branch:$('branch').value,keep:$('keep').checked,auto:$('auto').checked,token:$('keep').checked?$('token').value:''}))}catch{}};
-const s=load();['repo','branch','token'].forEach(k=>{if(s[k])$(k).value=s[k]});$('keep').checked=!!s.keep;$('auto').checked=!!s.auto;
-['repo','branch','token','keep','auto'].forEach(k=>$(k).onchange=save);
+const save=()=>{try{localStorage.setItem('gitpush',JSON.stringify({repo:$('repo').value,branch:$('branch').value,keep:$('keep').checked,auto:$('auto').checked,token:$('keep').checked?$('token').value:'',vtoken:$('keep').checked?$('vtoken').value:''}))}catch{}};
+const s=load();['repo','branch','token','vtoken'].forEach(k=>{if(s[k])$(k).value=s[k]});$('keep').checked=!!s.keep;$('auto').checked=!!s.auto;
+['repo','branch','token','vtoken','keep','auto'].forEach(k=>$(k).onchange=save);
 const log=t=>$('log').textContent+='\n'+t;
 
 async function gh(path,method='GET',body){
@@ -149,8 +150,66 @@ async function push(){
     await gh('/git/refs/heads/'+ref,'PATCH',{sha:c.sha});
     log('✅ Berhasil: '+files.length+' file.');
     const a=document.createElement('a');a.href=c.html_url;a.textContent='Lihat commit';a.target='_blank';a.rel='noopener';$('log').append('\n',a);
+    if($('vtoken').value.trim())await deploy(c.sha,branch);
   }catch(e){log('❌ '+e.message)}
   finally{$('go').disabled=$('files').disabled=false;$('files').value=''}
+}
+async function vc(path,method='GET',body){
+  const r=await fetch('/api/vercel',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+$('vtoken').value.trim()},body:JSON.stringify({path,method,body})});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error('Vercel: '+(d.error?.message||r.status));
+  return d;
+}
+const wait=ms=>new Promise(ok=>setTimeout(ok,ms));
+
+async function framework(sha){
+  try{
+    const f=await gh('/contents/package.json?ref='+sha);
+    const j=JSON.parse(atob(f.content.replace(/\s/g,'')));
+    const d={...j.dependencies,...j.devDependencies};
+    return d.next?'nextjs':d.vite?'vite':d['react-scripts']?'create-react-app':null;
+  }catch{return null}
+}
+
+async function deploy(sha,branch){
+  const info=await gh('');
+  const found=await vc('/v10/projects?repoUrl='+encodeURIComponent('https://github.com/'+info.full_name));
+  let project=(found.projects||found)[0];
+  const start=()=>vc('/v13/deployments?skipAutoDetectionConfirmation=1','POST',{name:project.name,project:project.id,
+    ...(branch===info.default_branch?{target:'production'}:{}),gitSource:{type:'github',repoId:info.id,ref:branch,sha}});
+  let id;
+  if(!project){
+    log('Menyambungkan ke Vercel…');
+    const name=info.name.toLowerCase().replace(/[^a-z0-9._-]+/g,'-').replace(/-{3,}/g,'--');
+    project=await vc('/v11/projects','POST',{name,framework:await framework(sha),gitRepository:{type:'github',repo:info.full_name}});
+    id=(await start()).id;
+  }else{
+    log('Menunggu Vercel…');
+    for(let i=0;i<10&&!id;i++){
+      await wait(3000);
+      const list=await vc('/v6/deployments?limit=20&projectId='+project.id);
+      id=list.deployments.find(d=>d.meta?.githubCommitSha===sha)?.uid;
+    }
+    if(!id)id=(await start()).id;
+  }
+  log('Build berjalan…');
+  for(let i=0;i<200;i++){
+    const d=await vc('/v13/deployments/'+id);
+    if(d.readyState==='ERROR'||d.readyState==='CANCELED')throw new Error('Build gagal: '+(d.errorMessage||'cek log di Vercel'));
+    if(d.readyState==='READY'){
+      const host=(d.alias||[]).slice().sort((a,b)=>a.length-b.length)[0]||d.url;
+      return showLink('https://'+host);
+    }
+    await wait(3000);
+  }
+  throw new Error('Build terlalu lama, cek dashboard Vercel.');
+}
+
+function showLink(url){
+  const a=document.createElement('a');a.href=a.textContent=url;a.target='_blank';a.rel='noopener';
+  const b=document.createElement('button');b.textContent='Salin link';
+  b.onclick=()=>navigator.clipboard.writeText(url).then(()=>b.textContent='Tersalin',()=>b.textContent='Gagal salin');
+  $('log').replaceChildren('✅ Sudah online:\n',a,b);
 }
 let repos=[];
 function tab(name){
